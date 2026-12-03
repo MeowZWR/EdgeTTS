@@ -1,85 +1,40 @@
+using System.Buffers.Binary;
 using System.Net.WebSockets;
+using System.Security;
 using System.Text;
 
 namespace EdgeTTS.Network;
 
 internal static class AzureWSSynthesiser
 {
-    private const int WEBSOCKET_TIMEOUT_MS = 15000;
-    private const int BUFFER_SIZE          = 4096;
-    private const int MAX_RETRIES          = 9;
-    private const int RETRY_DELAY_MS       = 1000;
+    private const int BUFFER_SIZE = 4096;
 
     public static async Task<byte[]> SynthesisAsync
     (
         WebSocket         ws,
-        CancellationToken cancellationToken,
         string            text,
         int               speed,
         int               pitch,
         int               volume,
         string            voice,
-        string?           style       = null,
-        int               styleDegree = 100,
-        string?           role        = null
+        CancellationToken cancellationToken
     )
     {
         ArgumentNullException.ThrowIfNull(ws);
         ArgumentNullException.ThrowIfNull(text);
         ArgumentNullException.ThrowIfNull(voice);
 
-        var        retryCount    = 0;
-        Exception? lastException = null;
-
-        while (retryCount < MAX_RETRIES)
-        {
-            try
-            {
-                using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeoutCts.CancelAfter(WEBSOCKET_TIMEOUT_MS);
-
-                return await ExecuteSynthesisAsync
-                       (
-                           ws,
-                           text,
-                           speed,
-                           pitch,
-                           volume,
-                           voice,
-                           style,
-                           styleDegree,
-                           role,
-                           timeoutCts.Token
-                       ).ConfigureAwait(false);
-            }
-            catch (Exception ex) when (ShouldRetry(ex) && retryCount < MAX_RETRIES - 1)
-            {
-                lastException = ex;
-                retryCount++;
-
-                await Task.Delay(RETRY_DELAY_MS * retryCount, cancellationToken).ConfigureAwait(false);
-
-                if (ws.State != WebSocketState.Open)
-                {
-                    throw new InvalidOperationException
-                    (
-                        "WebSocket connection lost and needs to be re-established",
-                        ex
-                    );
-                }
-            }
-        }
-
-        throw new IOException($"Synthesis failed after {MAX_RETRIES} attempts", lastException);
+        return await ExecuteSynthesisAsync
+               (
+                   ws,
+                   text,
+                   speed,
+                   pitch,
+                   volume,
+                   voice,
+                   cancellationToken
+               ).ConfigureAwait(false);
     }
-
-    private static bool ShouldRetry(Exception ex) =>
-        ex switch
-        {
-            IOException             => true,
-            WebSocketException wsEx => wsEx.WebSocketErrorCode != WebSocketError.InvalidState,
-            _                       => false
-        };
 
     private static async Task<byte[]> ExecuteSynthesisAsync
     (
@@ -89,9 +44,6 @@ internal static class AzureWSSynthesiser
         int               pitch,
         int               volume,
         string            voice,
-        string?           style,
-        int               styleDegree,
-        string?           role,
         CancellationToken cancellationToken
     )
     {
@@ -103,38 +55,19 @@ internal static class AzureWSSynthesiser
             if (ws.State != WebSocketState.Open)
                 throw new WebSocketException(WebSocketError.InvalidState, "WebSocket connection is not open");
 
-            using var sendLock = new SemaphoreSlim(1, 1);
-
-            await SendWithRetryAsync
+            await SendConfigurationAsync(ws, requestID, timestamp, cancellationToken).ConfigureAwait(false);
+            await SendSpeechRequestAsync
             (
-                () =>
-                    SendConfigurationAsync(ws, requestID, timestamp, cancellationToken),
-                sendLock,
+                ws,
+                requestID,
+                timestamp,
+                text,
+                speed,
+                pitch,
+                volume,
+                voice,
                 cancellationToken
             ).ConfigureAwait(false);
-
-            await SendWithRetryAsync
-                (
-                    () =>
-                        SendSpeechRequestAsync
-                        (
-                            ws,
-                            requestID,
-                            timestamp,
-                            text,
-                            speed,
-                            pitch,
-                            volume,
-                            voice,
-                            style,
-                            styleDegree,
-                            role,
-                            cancellationToken
-                        ),
-                    sendLock,
-                    cancellationToken
-                )
-                .ConfigureAwait(false);
 
             return await ReceiveAudioDataAsync(ws, requestID, cancellationToken).ConfigureAwait(false);
         }
@@ -142,35 +75,6 @@ internal static class AzureWSSynthesiser
         {
             await SafeCloseWebSocketAsync(ws).ConfigureAwait(false);
             throw;
-        }
-    }
-
-    private static async Task SendWithRetryAsync
-    (
-        Func<Task>        sendAction,
-        SemaphoreSlim     sendLock,
-        CancellationToken cancellationToken
-    )
-    {
-        var attempts = 0;
-
-        while (attempts < 2) // 最多重试一次
-        {
-            try
-            {
-                await sendLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-                await sendAction().ConfigureAwait(false);
-                return;
-            }
-            catch (Exception ex) when (ex is IOException or WebSocketException && attempts == 0)
-            {
-                attempts++;
-                await Task.Delay(500, cancellationToken).ConfigureAwait(false);
-            }
-            finally
-            {
-                sendLock.Release();
-            }
         }
     }
 
@@ -184,7 +88,7 @@ internal static class AzureWSSynthesiser
         using var buffer        = new MemoryStream();
         var       state         = ProtocolState.NotStarted;
         var       receiveBuffer = new byte[BUFFER_SIZE];
-        var       messageBuffer = new List<byte>();
+        using var messageBuffer = new MemoryStream();
 
         try
         {
@@ -200,6 +104,7 @@ internal static class AzureWSSynthesiser
                 {
                     if (buffer.Length > 0 && state == ProtocolState.Streaming)
                         return buffer.ToArray();
+
                     throw;
                 }
 
@@ -212,7 +117,7 @@ internal static class AzureWSSynthesiser
                     case WebSocketMessageType.Text:
                     {
                         var message = Encoding.UTF8.GetString(receiveBuffer, 0, result.Count);
-                        state = await HandleTextMessageAsync(message, requestID, state).ConfigureAwait(false);
+                        state = HandleTextMessage(message, requestID, state);
 
                         if (state == ProtocolState.Streaming && message.Contains(PathConstants.TURN_END))
                             return buffer.ToArray();
@@ -221,13 +126,13 @@ internal static class AzureWSSynthesiser
                     }
                     case WebSocketMessageType.Binary:
                     {
-                        messageBuffer.AddRange(new ArraySegment<byte>(receiveBuffer, 0, result.Count));
+                        messageBuffer.Write(receiveBuffer, 0, result.Count);
 
                         if (result.EndOfMessage)
                         {
-                            await HandleBinaryMessageAsync(messageBuffer.ToArray(), requestID, buffer).ConfigureAwait(false);
+                            HandleBinaryMessage(messageBuffer.GetBuffer().AsSpan(0, (int)messageBuffer.Length), requestID, buffer);
                             state = ProtocolState.Streaming;
-                            messageBuffer.Clear();
+                            messageBuffer.SetLength(0);
                         }
 
                         break;
@@ -316,13 +221,17 @@ internal static class AzureWSSynthesiser
         int               pitch,
         int               volume,
         string            voice,
-        string?           style,
-        int               styleDegree,
-        string?           role,
         CancellationToken cancellationToken
     )
     {
-        var ssml = CreateSSML(text, speed, pitch, volume, voice, style, styleDegree, role);
+        var ssml = CreateSSML
+        (
+            text,
+            speed,
+            pitch,
+            volume,
+            voice
+        );
         var request = new StringBuilder()
                       .AppendLine(PathConstants.SSML)
                       .AppendLine($"X-RequestID:{requestID}")
@@ -335,7 +244,7 @@ internal static class AzureWSSynthesiser
         await SendWebSocketTextAsync(ws, request, cancellationToken).ConfigureAwait(false);
     }
 
-    private static Task<ProtocolState> HandleTextMessageAsync
+    private static ProtocolState HandleTextMessage
     (
         string        message,
         string        requestID,
@@ -343,44 +252,44 @@ internal static class AzureWSSynthesiser
     )
     {
         if (!message.Contains(requestID))
-            return Task.FromResult(state);
+            return state;
 
-        return Task.FromResult
-        (
-            state switch
-            {
-                ProtocolState.NotStarted when message.Contains(PathConstants.TURN_START) => ProtocolState.TurnStarted,
-                ProtocolState.TurnStarted when message.Contains(PathConstants.TURN_END)  => throw new IOException("Unexpected turn.end"),
-                _                                                                        => state
-            }
-        );
+        return state switch
+        {
+            ProtocolState.NotStarted when message.Contains(PathConstants.TURN_START) => ProtocolState.TurnStarted,
+            ProtocolState.TurnStarted when message.Contains(PathConstants.TURN_END)  => throw new IOException("Unexpected turn.end"),
+            _                                                                        => state
+        };
     }
 
-    private static async Task HandleBinaryMessageAsync
+    private static void HandleBinaryMessage
     (
-        byte[]       data,
-        string       requestID,
-        MemoryStream buffer
+        ReadOnlySpan<byte> data,
+        string             requestID,
+        MemoryStream       buffer
     )
     {
         if (data.Length < 2)
             throw new IOException("Message too short");
 
-        var headerLen = BitConverter.ToUInt16([data[1], data[0]], 0);
+        var headerLen = BinaryPrimitives.ReadUInt16BigEndian(data);
         if (data.Length < 2 + headerLen)
             throw new IOException("Message too short");
 
-        var header = Encoding.UTF8.GetString(data, 2, headerLen);
+        var header = Encoding.UTF8.GetString(data.Slice(2, headerLen));
         if (!header.EndsWith($"{PathConstants.AUDIO}\r\n"))
             return;
 
         if (!header.Contains(requestID))
             throw new IOException("Unexpected request id during streaming");
 
-        await buffer.WriteAsync(data.AsMemory(2 + headerLen)).ConfigureAwait(false);
+        buffer.Write(data[(2 + headerLen)..]);
     }
 
-    private static async Task SafeCloseWebSocketAsync(WebSocket ws)
+    private static async Task SafeCloseWebSocketAsync
+    (
+        WebSocket ws
+    )
     {
         try
         {
@@ -403,54 +312,32 @@ internal static class AzureWSSynthesiser
             }
             catch
             {
-                /* ignored */
+                // ignored
             }
         }
     }
 
     private static string CreateSSML
     (
-        string  text,
-        int     speed,
-        int     pitch,
-        int     volume,
-        string  voice,
-        string? style       = null,
-        int     styleDegree = 100,
-        string? role        = null
+        string text,
+        int    speed,
+        int    pitch,
+        int    volume,
+        string voice
     ) =>
         new StringBuilder()
             .Append("<speak xmlns=\"http://www.w3.org/2001/10/synthesis\" xmlns:mstts=\"http://www.w3.org/2001/mstts\" version=\"1.0\" xml:lang=\"en-US\">")
-            .Append($"<voice name=\"{voice}\">")
+            .Append($"<voice name=\"{EscapeXMLAttribute(voice)}\">")
             .Append($"<prosody rate=\"{speed - 100}%\" pitch=\"{(pitch - 100) / 2}%\" volume=\"{Math.Clamp(volume, 1, 100)}\">")
-            .Append(BuildExpressAs(text, style, styleDegree, role))
+            .Append(text)
             .Append("</prosody></voice></speak>")
             .ToString();
 
-    private static string BuildExpressAs(string text, string? style, int styleDegree, string? role)
-    {
-        if (string.IsNullOrWhiteSpace(style)                            ||
-            string.IsNullOrWhiteSpace(role)                             ||
-            style.Equals("general", StringComparison.OrdinalIgnoreCase) ||
-            role.Equals("default", StringComparison.OrdinalIgnoreCase))
-            return text;
-
-        var sb = new StringBuilder("<mstts:express-as");
-
-        if (!string.IsNullOrWhiteSpace(style))
-        {
-            sb.Append($" style=\"{style}\"")
-              .Append($" styledegree=\"{Math.Max(1, styleDegree) / 100.0f}\"");
-        }
-
-        if (!string.IsNullOrWhiteSpace(role))
-            sb.Append($" role=\"{role}\"");
-
-        return sb.Append('>')
-                 .Append(text)
-                 .Append("</mstts:express-as>")
-                 .ToString();
-    }
+    private static string EscapeXMLAttribute
+    (
+        string value
+    ) =>
+        SecurityElement.Escape(value);
 
     private static class PathConstants
     {
