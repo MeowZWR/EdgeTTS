@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using System.Runtime.ExceptionServices;
 using NAudio.Wave;
 
 namespace EdgeTTS.Common;
@@ -5,8 +7,8 @@ namespace EdgeTTS.Common;
 public sealed class AudioPlayer : IDisposable, IAsyncDisposable
 {
     private readonly AudioFileReader      audioFile;
-    private readonly IWavePlayer          waveOut;
-    private readonly TaskCompletionSource playbackStopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private          IWavePlayer          waveOut;
+    private          TaskCompletionSource<Exception?> playbackStopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private          int                  isDisposed;
 
     public AudioPlayer
@@ -73,27 +75,40 @@ public sealed class AudioPlayer : IDisposable, IAsyncDisposable
         if (Interlocked.Exchange(ref isDisposed, 1) != 0)
             return;
 
+        ReleaseOutput(waveOut);
         try
         {
-            waveOut.Stop();
+            audioFile.Dispose();
         }
-        catch
+        catch (Exception ex)
         {
-            // ignored
+            Trace.TraceWarning($"EdgeTTS failed to release the audio file: {ex}");
         }
-
-        waveOut.PlaybackStopped -= WaveOut_PlaybackStopped;
-        waveOut.Dispose();
-        audioFile.Dispose();
-        playbackStopped.TrySetResult();
+        finally
+        {
+            playbackStopped.TrySetResult(null);
+        }
     }
 
-    private void WaveOut_PlaybackStopped
-    (
-        object?          sender,
-        StoppedEventArgs e
-    ) =>
-        playbackStopped.TrySetResult();
+    private void WaveOut_PlaybackStopped(object? sender, StoppedEventArgs e)
+    {
+        if (ReferenceEquals(sender, waveOut))
+            playbackStopped.TrySetResult(e.Exception);
+    }
+
+    private void ReleaseOutput(IWavePlayer output)
+    {
+        output.PlaybackStopped -= WaveOut_PlaybackStopped;
+        StopOutput(output);
+        try
+        {
+            output.Dispose();
+        }
+        catch (Exception ex)
+        {
+            Trace.TraceWarning($"EdgeTTS failed to release {output.GetType().Name}: {ex}");
+        }
+    }
 
     public static async Task PlayAudioAsync
     (
@@ -112,13 +127,18 @@ public sealed class AudioPlayer : IDisposable, IAsyncDisposable
         if (Volatile.Read(ref isDisposed) != 0)
             return;
 
+        StopOutput(waveOut);
+    }
+
+    private void StopOutput(IWavePlayer output)
+    {
         try
         {
-            waveOut.Stop();
+            output.Stop();
         }
-        catch
+        catch (Exception ex)
         {
-            // ignored
+            Trace.TraceWarning($"EdgeTTS failed to stop {output.GetType().Name}: {ex}");
         }
     }
 
@@ -149,21 +169,40 @@ public sealed class AudioPlayer : IDisposable, IAsyncDisposable
     {
         try
         {
-            cancellationToken.ThrowIfCancellationRequested();
-            waveOut.Init(audioFile);
-            cancellationToken.ThrowIfCancellationRequested();
-            waveOut.Play();
+            try
+            {
+                StartOutput(cancellationToken);
+            }
+            catch (Exception ex) when (waveOut is WaveOutEvent
+                                       && ex is not OperationCanceledException
+                                       && !cancellationToken.IsCancellationRequested)
+            {
+                Trace.TraceWarning($"EdgeTTS could not start WaveOut; trying default DirectSound: {ex}");
+                var failedOutput = waveOut;
+                waveOut = new DirectSoundOut();
+                ReleaseOutput(failedOutput);
+                playbackStopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                waveOut.PlaybackStopped += WaveOut_PlaybackStopped;
+                audioFile.Position = 0;
+                StartOutput(cancellationToken);
+            }
 
-            await playbackStopped.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-            throw;
+            var playbackError = await playbackStopped.Task.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (playbackError is not null)
+                ExceptionDispatchInfo.Throw(playbackError);
         }
         finally
         {
             Stop();
         }
+    }
+
+    private void StartOutput(CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        waveOut.Init(audioFile);
+        cancellationToken.ThrowIfCancellationRequested();
+        waveOut.Play();
     }
 
     private void ThrowIfDisposed() =>
